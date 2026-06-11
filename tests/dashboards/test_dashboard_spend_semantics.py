@@ -477,7 +477,7 @@ def test_dashboard_models_render_cost_and_token_series() -> None:
     assert '"valueKeys": [{"key": "kpi_non_cached_input_tokens"' in html
     cost_spec = html[html.index('"id": "cost_split_by_model"') :]
     cost_spec = cost_spec[: cost_spec.index("</script>")]
-    assert '"indexAxis": "y"' in cost_spec
+    assert '"indexAxis": "x"' in cost_spec
     token_spec = html[html.index('"id": "token_mix_by_model"') :]
     token_spec = token_spec[: token_spec.index("</script>")]
     assert '"indexAxis": "x"' in token_spec
@@ -710,8 +710,12 @@ def test_dashboard_error_type_chart_shows_model_source() -> None:
     daily_error_spec = daily_error_spec[: daily_error_spec.index("</script>")]
     assert '"colorBy": "error_type"' in daily_error_spec
     assert "error_type_source" in html
-    assert "Errors by type, status, client, and model" in html
-    assert "recent raw messages stay in the detail table below" in html
+    assert "Top error messages by type and model" in html
+    assert "groups the actual error messages" in html
+    assert (
+        '"groupBy": ["error_type", "status_code", "error_message", "client_family", "model"]'
+        in html
+    )
     assert "Error counts and rates by model and client" in html
 
 

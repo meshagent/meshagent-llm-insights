@@ -175,10 +175,10 @@ native `Skill` tool. Prior tool calls and tool-result payloads are skipped so
 reading skill-related files does not create phantom availability.
 
 Skill loads are counted only from current-response tool events. Native `Skill`
-tool calls are counted as provider-native skill invocations. For MeshAgent SDK
-and Codex-style harnesses, `skill_load_count` means a tool call read or loaded a
-`SKILL.md` path; this is a heuristic activation signal, not a count of all tool
-executions performed while using the skill.
+tool calls are counted directly. For MeshAgent SDK and Codex-style harnesses,
+`skill_load_count` means a tool call read or loaded a `SKILL.md` path; this is
+a heuristic activation signal, not a count of all tool executions performed
+while using the skill.
 
 | Column | Type | How it is populated |
 |---|---|---|

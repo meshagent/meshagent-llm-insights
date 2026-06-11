@@ -340,13 +340,14 @@ def test_dashboard_pipeline_summary_shows_operational_status() -> None:
         },
     )
 
-    assert "Showing fast Pipeline summary" in html
+    assert "Showing fast Pipeline summary" not in html
     assert "Latest raw ingest" in html
     assert "Rows ingested" in html
     assert "900" in html
     assert "File failures" in html
     assert "Latest insights build" in html
-    assert "Requests summarized" in html
+    assert "Insight rows" in html
+    assert "llm_request_insights processed" in html
     assert "Requests merged" in html
     assert "120" in html
     assert "Raw file ingest status" in html

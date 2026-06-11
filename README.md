@@ -1,7 +1,7 @@
 # MeshAgent LLM Insights
 
 MeshAgent provides an LLM proxy for routing OpenAI and Anthropic traffic through
-your MeshAgent project. Agents you build on MeshAgent, built-in agents such as
+your MeshAgent project. Agents you build on MeshAgent, built-in agents such as the
 Assistant, and local tools such as Codex or Claude Code can all use that proxy.
 When you run `meshagent setup`, the CLI can configure supported local tools to
 use MeshAgent-managed OpenAI and Anthropic access for the active project.
@@ -16,7 +16,7 @@ MeshAgent project.
 
 ## What This Deploys
 
-This example creates room datasets, scheduled tasks, and a dashboard service.
+This example creates room datasets, scheduled tasks, and a private dashboard accessible by members of the room.
 
 Room datasets are MeshAgent tables stored in the room:
 
@@ -313,8 +313,8 @@ meshagent service update \
   -f dashboards/dashboard_assistant_service.yaml
 ```
 
-Then build and deploy the dashboard service with a private, cookie-validated
-URL. This is the default and recommended mode because the dashboard shows
+Then build and deploy the dashboard service as a private, cookie-validated
+service. This is the default and recommended mode because the dashboard shows
 project-wide LLM usage, spend, participants, rooms, models, request metadata,
 and errors.
 
@@ -325,23 +325,29 @@ meshagent deploy \
   . \
   --room "$ROOM" \
   --tag llm-dashboard-web:latest \
-  --domain "$DASHBOARD_DOMAIN" \
   --dockerfile-path /context/Dockerfile.dashboard \
   --private \
   --validation-mode=cookie \
-  --extra-port=llm-dashboard-assistant:/messages \
   --env DASHBOARD_ROOM="$ROOM" \
   --wait
 ```
 
-Do not add `--public`. The `--domain` flag is still used for the normal
-private deployment because it creates the hostname users open in the browser.
-Without a route, the private container can be running while the dashboard URL
-returns `404`.
+Do not add `--public`. Also do not prefix `--tag` with your project, instance,
+or room name. The tag name controls the service name; changing it can create a
+second dashboard service instead of updating `llm-dashboard-web`.
 
-If you intentionally want no browser URL, omit `--domain`; the private service
-will still run inside the room, but `https://<dashboard-domain>/` will not
-exist.
+Render an explicit route manifest and create or update the route from that file:
+
+```bash
+uv run python -m scripts.render_dashboard_route \
+  --room "$ROOM" \
+  --domain "$DASHBOARD_DOMAIN"
+
+meshagent route create -f .generated/dashboard_route.yaml
+```
+
+If the route already exists, use `meshagent route update "$DASHBOARD_DOMAIN" -f
+.generated/dashboard_route.yaml` instead of `route create`.
 
 After deployment, verify that the route exists and points to the dashboard room:
 
@@ -367,14 +373,10 @@ An unauthenticated request to the dashboard should return `401`, not `200`:
 curl -I "https://$DASHBOARD_DOMAIN/"
 ```
 
-The deploy command may label the hostname as `Public domain` in CLI output even
-when `--private` is set. Treat the service port metadata and unauthenticated
-HTTP response as the source of truth.
-
-If you create or update a project route manually, use `paths`, not `routes`.
-Route targets should include both service name and port, for example
-`llm-dashboard-web:8000`. A bare port such as `8000` can be ambiguous when a
-room has more than one service exposing the same port. Use this shape:
+The route must use `paths`, not `routes`, and route targets must include both
+service name and port, for example `llm-dashboard-web:8000`. A bare port such
+as `8000` can be ambiguous when a room has more than one service exposing the
+same port. The rendered route uses this shape:
 
 ```yaml
 version: v1

@@ -1060,14 +1060,7 @@ def build_pipeline_health_html(pipeline_health: dict[str, Any] | None) -> str:
             "</div>"
         )
     )
-    summary_notice = (
-        '<div class="notice">'
-        "Showing fast Pipeline summary from run metadata and file ingest status. "
-        "Deep raw-vs-insights diagnostics are not run during normal dashboard loads."
-        "</div>"
-        if summary_mode
-        else ""
-    )
+    summary_notice = ""
     raw_feed_value = (
         "deep mode only" if summary_mode else freshness.get("raw_event_rows")
     )
@@ -1203,11 +1196,11 @@ def build_pipeline_health_html(pipeline_health: dict[str, Any] | None) -> str:
                     insight_status_hint,
                 ),
                 _metric_card(
-                    "Requests summarized",
+                    "Insight rows",
                     freshness.get("insight_request_ids")
                     if insights_available
                     else "unavailable",
-                    f"processed {freshness.get('latest_insight_processed_at', '—')}",
+                    f"llm_request_insights processed {freshness.get('latest_insight_processed_at', '—')}",
                 ),
                 _metric_card(
                     "Requests merged",
@@ -1291,7 +1284,7 @@ def build_pipeline_health_html(pipeline_health: dict[str, Any] | None) -> str:
                 freshness.get("insight_request_ids")
                 if insights_available
                 else "unavailable",
-                f"processed {freshness.get('latest_insight_processed_at', '—')}",
+                f"llm_request_insights processed {freshness.get('latest_insight_processed_at', '—')}",
             ),
             _metric_card(
                 "Raw IDs missing insights",
@@ -1873,7 +1866,6 @@ def build_html(
                 ],
                 chart_type="bar",
                 stacked=True,
-                horizontal=True,
                 axis_label_mode="model",
                 tooltip_total=True,
                 tooltip_format="money",
@@ -2286,17 +2278,19 @@ def build_html(
             ),
             dynamic_table_html(
                 table_id="error_type_source",
-                title="Errors by type, status, client, and model",
-                hint="groups error requests without high-cardinality message text; recent raw messages stay in the detail table below",
+                title="Top error messages by type and model",
+                hint="groups the actual error messages with status, client, and request model so recurring failures are visible",
                 group_by=[
                     "error_type",
                     "status_code",
+                    "error_message",
                     "client_family",
                     "model",
                 ],
                 columns=[
                     {"key": "error_type", "label": "error type", "agg": "group"},
                     {"key": "status_code", "label": "status", "agg": "group"},
+                    {"key": "error_message", "label": "error message", "agg": "group"},
                     {"key": "client_family", "label": "client", "agg": "group"},
                     {"key": "model", "label": "request model", "agg": "group"},
                     {
@@ -2342,7 +2336,7 @@ def build_html(
         [
             '<div id="tab-capabilities" class="tab-content hidden">',
             '<h2 class="section-h">Capabilities And Context</h2>',
-            '<div class="notice">The feed exposes used tool calls for normalized categories. Available inventory is currently reliable for MCP servers/tools and skills, not every provider-native tool.</div>',
+            '<div class="notice">Used tool calls are counted in normalized categories. Available tool inventory is tracked for MCP tools and MeshAgent skills; built-in provider tools are counted when used, but may not have a separate available-tool inventory.</div>',
             '<div class="grid">',
             dynamic_chart_html(
                 chart_id="tool_category_mix",

@@ -43,8 +43,8 @@ meshagent service update \
 ```
 
 Then build and deploy `Dockerfile.dashboard`. The live server listens on
-`PORT`, or `8000` by default. Deploy the dashboard with a private,
-cookie-validated URL unless you have a specific reason to expose usage and spend
+`PORT`, or `8000` by default. Deploy the dashboard service as private and
+cookie-validated unless you have a specific reason to expose usage and spend
 data outside the room.
 
 ```bash
@@ -54,19 +54,30 @@ meshagent deploy \
   . \
   --room "$ROOM" \
   --tag llm-dashboard-web:latest \
-  --domain "$DASHBOARD_DOMAIN" \
   --dockerfile-path /context/Dockerfile.dashboard \
   --private \
   --validation-mode=cookie \
-  --extra-port=llm-dashboard-assistant:/messages \
   --env DASHBOARD_ROOM="$ROOM" \
   --wait
 ```
 
-Do not add `--public` for the default example deployment. Keep `--domain` when
-you want a browser URL; it creates the private route. If you omit `--domain`,
-the service can be running and private while the expected dashboard URL returns
-`404`.
+Do not add `--public` for the default example deployment. Do not prefix `--tag`
+with your project, instance, or room name; the tag controls the service name,
+and changing it can create a second dashboard service instead of updating
+`llm-dashboard-web`.
+
+Render and apply a route with explicit `service:port` targets:
+
+```bash
+uv run python -m scripts.render_dashboard_route \
+  --room "$ROOM" \
+  --domain "$DASHBOARD_DOMAIN"
+
+meshagent route create -f .generated/dashboard_route.yaml
+```
+
+If the route already exists, use `meshagent route update "$DASHBOARD_DOMAIN" -f
+.generated/dashboard_route.yaml` instead of `route create`.
 
 After deploying, verify the route and privacy settings:
 
@@ -79,12 +90,8 @@ curl -I "https://$DASHBOARD_DOMAIN/"
 The service port should have `public: false`, cookie validation should be set,
 and unauthenticated HTTP should return `401`.
 
-The deploy command may label the hostname as `Public domain` in CLI output even
-when `--private` is set. Verify the route and service metadata before treating
-the URL as public or private.
-
-If you create a project route manually, use `paths`, not `routes`, and use
-service-qualified targets:
+The route must use `paths`, not `routes`, and must use service-qualified
+targets:
 
 ```yaml
 version: v1
