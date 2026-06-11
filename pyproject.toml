@@ -1,0 +1,23 @@
+[project]
+name = "meshagent-llm-insights"
+version = "0.1.0"
+description = "Turn MeshAgent LLM proxy traffic into queryable room tables and a live usage, cost, and tooling dashboard."
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
+dependencies = [
+    "meshagent-api==0.44.10",
+    "meshagent-cli==0.44.10",
+    "meshagent-llm-proxy==0.44.10",
+    "aiohttp[speedups]",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+]
+
+[tool.uv]
+package = false

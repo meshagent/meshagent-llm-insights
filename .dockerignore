@@ -1,0 +1,13 @@
+.venv/
+.pytest_cache/
+.ruff_cache/
+.generated/
+__pycache__/
+*.pyc
+dashboards/generated/
+tests/request_insights/generated/
+billing_exports/
+cost-by-provider*.csv
+cost-by-provider*.tsv
+*.billing.csv
+*.billing.tsv

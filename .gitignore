@@ -216,3 +216,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# MeshAgent LLM Insights generated output and private billing exports
+.generated/
+tests/request_insights/generated/
+dashboards/generated/
+billing_exports/
+cost-by-provider*.csv
+cost-by-provider*.tsv
+*.billing.csv
+*.billing.tsv
+
+# New scratch notes. Historical notes already tracked by git remain tracked.
+notes/

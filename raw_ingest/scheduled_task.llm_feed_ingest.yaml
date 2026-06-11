@@ -1,0 +1,43 @@
+version: v1
+kind: ScheduledTask
+metadata:
+  name: llm-feed-events-ingest
+schedule: "*/15 * * * *"
+active: true
+container:
+  image: meshagent/python-sdk-slim:default
+  # Default mode is retain: merged feed files move under the configured
+  # retained source prefix as YYYY/MM/DD folders, so the raw JSONL audit trail is kept.
+  # To delete merged files instead, replace the last two command flags with:
+  #   --file-retention delete
+  command: >-
+    python -B /room/.jobs/llm_proxy_processing/current/raw_ingest/ingest_llm_feed_events.py
+    --connection-mode ambient
+    --storage-access direct
+    --source-prefix __SOURCE_PREFIX__
+    --table llm_feed_events
+    --pipeline-runs-table llm_pipeline_runs
+    --file-status-table llm_feed_file_ingest_status
+    --batch-size 500
+    --file-batch-size 100
+    --limit-files 250
+    --file-retention retain
+    --retained-source-prefix __RETAINED_SOURCE_PREFIX__
+  working_dir: /room/.jobs/llm_proxy_processing/current
+  environment:
+    - name: MESHAGENT_TOKEN
+      token:
+        identity: llm-feed-ingester
+        role: agent
+    - name: MESHAGENT_ROOM
+      value: __MESHAGENT_ROOM__
+    - name: MESHAGENT_API_URL
+      value: __MESHAGENT_API_URL__
+    - name: PYTHONUNBUFFERED
+      value: "1"
+    - name: PYTHONDONTWRITEBYTECODE
+      value: "1"
+  storage:
+    room:
+      - path: /room
+        read_only: true

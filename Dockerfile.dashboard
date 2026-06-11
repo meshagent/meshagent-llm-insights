@@ -1,0 +1,13 @@
+# Public MeshAgent Python SDK image from Docker Hub. Override with
+# --build-arg MESHAGENT_SDK_IMAGE=... to pin a different version.
+ARG MESHAGENT_SDK_IMAGE="meshagent/python-sdk:0.44.10"
+
+FROM ${MESHAGENT_SDK_IMAGE}
+
+WORKDIR /app
+COPY dashboards /app/dashboards
+COPY llm_insights /app/llm_insights
+COPY request_insights /app/request_insights
+
+EXPOSE 8000
+ENTRYPOINT ["python3", "-m", "dashboards.live_server"]

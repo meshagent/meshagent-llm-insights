@@ -1,0 +1,37 @@
+version: v1
+kind: ScheduledTask
+metadata:
+  name: llm-request-insights-build
+schedule: 0 */6 * * *
+active: true
+container:
+  # The full python-sdk image already includes meshagent-llm-proxy (and its
+  # meshagent-anthropic/meshagent-openai dependencies), so the builder module
+  # runs directly against the installed packages.
+  image: meshagent/python-sdk:default
+  command: >-
+    python -B -m request_insights.build_llm_request_insights
+    --connection-mode ambient
+    --source-table llm_feed_events
+    --target-table llm_request_insights
+    --pending-only
+    --batch-size 100
+    --merge-batch-size 500
+  working_dir: /room/.jobs/llm_proxy_processing/current
+  environment:
+    - name: MESHAGENT_TOKEN
+      token:
+        identity: llm-request-insights
+        role: agent
+    - name: MESHAGENT_ROOM
+      value: __MESHAGENT_ROOM__
+    - name: MESHAGENT_API_URL
+      value: __MESHAGENT_API_URL__
+    - name: PYTHONUNBUFFERED
+      value: "1"
+    - name: PYTHONDONTWRITEBYTECODE
+      value: "1"
+  storage:
+    room:
+      - path: /room
+        read_only: true
