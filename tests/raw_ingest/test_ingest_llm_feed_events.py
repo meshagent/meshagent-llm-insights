@@ -15,6 +15,8 @@ from raw_ingest import ingest_llm_feed_events, prepare_llm_feed_events
 class FakeDatasets:
     def __init__(self) -> None:
         self.merges: list[tuple[str, str, list[dict]]] = []
+        self.inserts: list[tuple[str, list[dict]]] = []
+        self.deletes: list[tuple[str, str]] = []
         self.rows_by_table: dict[str, list[dict]] = {}
         self.ingested_source_paths: set[str] = set()
         self.ingested_source_counts: dict[str, int] = {}
@@ -37,6 +39,34 @@ class FakeDatasets:
                     self.ingested_source_counts[source_path] = (
                         self.ingested_source_counts.get(source_path, 0) + 1
                     )
+
+    async def insert(self, *, table: str, records: list[dict]) -> None:
+        self.inserts.append((table, records))
+        table_rows = self.rows_by_table.setdefault(table, [])
+        table_rows.extend(records)
+        if table == "llm_feed_events":
+            for record in records:
+                source_path = record.get("source_feed_path")
+                if isinstance(source_path, str):
+                    self.ingested_source_paths.add(source_path)
+                    self.ingested_source_counts[source_path] = (
+                        self.ingested_source_counts.get(source_path, 0) + 1
+                    )
+
+    async def delete(self, *, table: str, where: str) -> None:
+        self.deletes.append((table, where))
+        source_paths = set()
+        for match in ingest_llm_feed_events.re.finditer(r"'([^']*)'", where):
+            source_paths.add(match.group(1).replace("''", "'"))
+        if not source_paths:
+            return
+        table_rows = self.rows_by_table.setdefault(table, [])
+        table_rows[:] = [
+            row for row in table_rows if row.get("source_feed_path") not in source_paths
+        ]
+        for source_path in source_paths:
+            self.ingested_source_paths.discard(source_path)
+            self.ingested_source_counts.pop(source_path, None)
 
     async def sql(self, *, query: str, tables: list[str]):
         if "llm_feed_file_ingest_status" in tables:
@@ -222,6 +252,11 @@ def ingest_args(**overrides: object) -> argparse.Namespace:
         "batch_size": 500,
         "file_batch_size": 100,
         "limit_files": None,
+        "stale_file_status_retry_after_seconds": (
+            ingest_llm_feed_events.STALE_FILE_STATUS_RETRY_AFTER_SECONDS
+        ),
+        "repair_partial_retry_source_paths": True,
+        "fresh_file_write_mode": "merge",
         "line_limit": None,
         "delete_after_merge": False,
         "file_retention": "none",
@@ -441,6 +476,47 @@ def test_direct_storage_retain_merges_then_moves_with_status(
     heartbeat_rows = rows_for_table(fake_client, "llm_pipeline_runs")
     assert heartbeat_rows[-1]["status"] == "succeeded"
     assert heartbeat_rows[-1]["details_json"].to_json()["phase"] == "succeeded"
+
+
+def test_direct_storage_insert_mode_inserts_fresh_file_then_moves(
+    fake_client: FakeClient,
+) -> None:
+    file_name = "2026-05-19T01_02_03Z_abcdef.jsonl"
+    fake_client.storage.files[f"llm/{file_name}"] = feed_file_bytes()
+
+    asyncio.run(
+        ingest_llm_feed_events.ingest(
+            ingest_args(
+                storage_access="direct",
+                source_prefix="room://llm",
+                file_retention="retain",
+                retained_source_prefix="room://llm-logger-files",
+                pipeline_runs_table="llm_pipeline_runs",
+                file_status_table="llm_feed_file_ingest_status",
+                fresh_file_write_mode="insert",
+            )
+        )
+    )
+
+    retained_path = f"llm-logger-files/2026/05/19/{file_name}"
+    assert fake_client.storage.moved_paths == [(f"llm/{file_name}", retained_path)]
+    assert [table for table, _records in fake_client.datasets.inserts] == [
+        "llm_feed_events"
+    ]
+    assert not any(
+        table == "llm_feed_events"
+        for table, _on, _records in fake_client.datasets.merges
+    )
+    event_rows = fake_client.datasets.rows_by_table["llm_feed_events"]
+    assert [row["source_feed_path"] for row in event_rows] == [
+        f"room://llm-logger-files/2026/05/19/{file_name}"
+    ]
+    heartbeat_details = rows_for_table(fake_client, "llm_pipeline_runs")[-1][
+        "details_json"
+    ].to_json()
+    assert heartbeat_details["fresh_file_write_mode"] == "insert"
+    assert heartbeat_details["inserted_rows"] == 1
+    assert heartbeat_details["merged_write_rows"] == 0
 
 
 def test_direct_storage_retain_supports_dated_feed_folders(
@@ -677,6 +753,51 @@ def test_direct_storage_retries_merged_retain_status_and_moves_file(
     assert heartbeat_details["retry_merged_files"] == 1
 
 
+def test_direct_storage_insert_mode_still_merges_retry_file(
+    fake_client: FakeClient,
+) -> None:
+    file_name = "2026-05-19T01_02_03Z_abcdef.jsonl"
+    source_path = f"room://llm-logger-files/2026/05/19/{file_name}"
+    fake_client.storage.files[f"llm/{file_name}"] = feed_file_bytes()
+    fake_client.datasets.rows_by_table["llm_feed_file_ingest_status"] = [
+        {
+            "source_path": source_path,
+            "status": "merging",
+            "raw_path": f"llm/{file_name}",
+            "retained_path": f"llm-logger-files/2026/05/19/{file_name}",
+            "first_seen_at": datetime(2026, 5, 19, 1, 5, tzinfo=UTC),
+            "updated_at": datetime(2026, 5, 19, 1, 6, tzinfo=UTC),
+            "attempt_count": 1,
+        }
+    ]
+
+    asyncio.run(
+        ingest_llm_feed_events.ingest(
+            ingest_args(
+                storage_access="direct",
+                source_prefix="room://llm",
+                file_retention="retain",
+                retained_source_prefix="room://llm-logger-files",
+                file_status_table="llm_feed_file_ingest_status",
+                pipeline_runs_table="llm_pipeline_runs",
+                fresh_file_write_mode="insert",
+            )
+        )
+    )
+
+    assert fake_client.datasets.inserts == []
+    assert any(
+        table == "llm_feed_events"
+        for table, _on, _records in fake_client.datasets.merges
+    )
+    heartbeat_details = rows_for_table(fake_client, "llm_pipeline_runs")[-1][
+        "details_json"
+    ].to_json()
+    assert heartbeat_details["inserted_rows"] == 0
+    assert heartbeat_details["merged_write_rows"] == 1
+    assert heartbeat_details["retry_merged_files"] == 1
+
+
 def test_direct_storage_retry_reads_retained_file_after_lowercase_raw_not_found(
     fake_client: FakeClient,
 ) -> None:
@@ -718,6 +839,96 @@ def test_direct_storage_retry_reads_retained_file_after_lowercase_raw_not_found(
     assert final_status["attempt_count"] == 2
 
 
+def test_direct_storage_retry_finalizes_already_merged_file_without_remerging(
+    fake_client: FakeClient,
+) -> None:
+    file_name = "2026-05-19T01_02_03Z_abcdef.jsonl"
+    raw_path = f"llm/{file_name}"
+    retained_path = f"llm-logger-files/2026/05/19/{file_name}"
+    source_path = f"room://{retained_path}"
+    fake_client.storage.files[raw_path] = feed_file_bytes()
+    fake_client.datasets.ingested_source_paths.add(source_path)
+    fake_client.datasets.ingested_source_counts[source_path] = 1
+    fake_client.datasets.rows_by_table["llm_feed_file_ingest_status"] = [
+        {
+            "source_path": source_path,
+            "status": "merging",
+            "raw_path": raw_path,
+            "retained_path": retained_path,
+            "first_seen_at": datetime(2026, 5, 19, 1, 5, tzinfo=UTC),
+            "updated_at": datetime(2026, 5, 19, 1, 6, tzinfo=UTC),
+            "attempt_count": 1,
+        }
+    ]
+
+    asyncio.run(
+        ingest_llm_feed_events.ingest(
+            ingest_args(
+                storage_access="direct",
+                source_prefix="room://llm",
+                file_retention="retain",
+                retained_source_prefix="room://llm-logger-files",
+                file_status_table="llm_feed_file_ingest_status",
+            )
+        )
+    )
+
+    assert not any(
+        table == "llm_feed_events"
+        for table, _on, _records in fake_client.datasets.merges
+    )
+    assert fake_client.storage.moved_paths == [(raw_path, retained_path)]
+    final_status = rows_for_table(fake_client, "llm_feed_file_ingest_status")[-1]
+    assert final_status["status"] == "complete"
+    assert final_status["attempt_count"] == 2
+
+
+def test_direct_storage_retry_repairs_partial_file_before_remerging(
+    fake_client: FakeClient,
+) -> None:
+    file_name = "2026-05-19T01_02_03Z_abcdef.jsonl"
+    raw_path = f"llm/{file_name}"
+    retained_path = f"llm-logger-files/2026/05/19/{file_name}"
+    source_path = f"room://{retained_path}"
+    fake_client.storage.files[retained_path] = feed_file_bytes(
+        request_ids=["req-1", "req-2"]
+    )
+    fake_client.datasets.ingested_source_paths.add(source_path)
+    fake_client.datasets.ingested_source_counts[source_path] = 1
+    fake_client.datasets.rows_by_table["llm_feed_file_ingest_status"] = [
+        {
+            "source_path": source_path,
+            "status": "merging",
+            "raw_path": raw_path,
+            "retained_path": retained_path,
+            "first_seen_at": datetime(2026, 5, 19, 1, 5, tzinfo=UTC),
+            "updated_at": datetime(2026, 5, 19, 1, 6, tzinfo=UTC),
+            "attempt_count": 1,
+        }
+    ]
+
+    asyncio.run(
+        ingest_llm_feed_events.ingest(
+            ingest_args(
+                storage_access="direct",
+                source_prefix="room://llm",
+                file_retention="retain",
+                retained_source_prefix="room://llm-logger-files",
+                file_status_table="llm_feed_file_ingest_status",
+            )
+        )
+    )
+
+    assert fake_client.datasets.deletes == [
+        ("llm_feed_events", f"source_feed_path in ('{source_path}')")
+    ]
+    event_rows = rows_for_table(fake_client, "llm_feed_events")
+    assert [row["request_id"] for row in event_rows] == ["req-1", "req-2"]
+    final_status = rows_for_table(fake_client, "llm_feed_file_ingest_status")[-1]
+    assert final_status["status"] == "complete"
+    assert final_status["attempt_count"] == 2
+
+
 def test_direct_storage_skips_fresh_in_progress_status_during_listing(
     fake_client: FakeClient,
 ) -> None:
@@ -751,6 +962,125 @@ def test_direct_storage_skips_fresh_in_progress_status_during_listing(
 
     assert fake_client.storage.moved_paths == []
     assert rows_for_table(fake_client, "llm_feed_events") == []
+
+
+def test_direct_storage_can_retry_fresh_status_with_zero_retry_window(
+    fake_client: FakeClient,
+) -> None:
+    file_name = "2026-05-19T01_02_03Z_abcdef.jsonl"
+    raw_path = f"llm/{file_name}"
+    retained_path = f"llm-logger-files/2026/05/19/{file_name}"
+    source_path = f"room://{retained_path}"
+    fake_client.storage.files[raw_path] = feed_file_bytes()
+    fake_client.datasets.rows_by_table["llm_feed_file_ingest_status"] = [
+        {
+            "source_path": source_path,
+            "status": "downloading",
+            "raw_path": raw_path,
+            "retained_path": retained_path,
+            "first_seen_at": datetime.now(UTC),
+            "updated_at": datetime.now(UTC),
+            "attempt_count": 1,
+        }
+    ]
+
+    asyncio.run(
+        ingest_llm_feed_events.ingest(
+            ingest_args(
+                storage_access="direct",
+                source_prefix="room://llm",
+                file_retention="retain",
+                retained_source_prefix="room://llm-logger-files",
+                file_status_table="llm_feed_file_ingest_status",
+                stale_file_status_retry_after_seconds=0,
+            )
+        )
+    )
+
+    assert fake_client.storage.moved_paths == [(raw_path, retained_path)]
+    assert rows_for_table(fake_client, "llm_feed_events")
+
+
+def test_direct_storage_limit_reserves_capacity_for_listed_files_when_retries_hit_limit(
+    fake_client: FakeClient,
+) -> None:
+    retry_rows = []
+    for index in range(3):
+        file_name = f"2026-06-17T12_00_0{index}Z_retry{index}.jsonl"
+        raw_path = f"feeds/llm/2026/06/17/{file_name}"
+        retained_path = f"llm-logger-files/2026/06/17/{file_name}"
+        fake_client.storage.files[raw_path] = feed_file_bytes(
+            request_ids=[f"retry-{index}"]
+        )
+        retry_rows.append(
+            {
+                "source_path": f"room://{retained_path}",
+                "status": "merging",
+                "raw_path": raw_path,
+                "retained_path": retained_path,
+                "first_seen_at": datetime(2026, 6, 17, 12, 0, tzinfo=UTC),
+                "updated_at": datetime(2026, 6, 17, 12, 1, tzinfo=UTC),
+                "attempt_count": 10 - index,
+            }
+        )
+    listed_file_name = "2026-06-18T01_00_00Z_listed.jsonl"
+    fake_client.storage.files[f"feeds/llm/2026/06/18/{listed_file_name}"] = (
+        feed_file_bytes(request_ids=["listed"])
+    )
+    fake_client.datasets.rows_by_table["llm_feed_file_ingest_status"] = retry_rows
+
+    asyncio.run(
+        ingest_llm_feed_events.ingest(
+            ingest_args(
+                storage_access="direct",
+                source_prefix="room://feeds/llm",
+                file_retention="retain",
+                retained_source_prefix="room://llm-logger-files",
+                file_status_table="llm_feed_file_ingest_status",
+                limit_files=2,
+            )
+        )
+    )
+
+    source_paths = [
+        row["source_feed_path"]
+        for row in rows_for_table(fake_client, "llm_feed_events")
+    ]
+    assert f"room://llm-logger-files/2026/06/18/{listed_file_name}" in source_paths
+    assert any("/2026/06/17/" in source_path for source_path in source_paths)
+
+
+def test_direct_storage_listing_limit_prefers_later_dated_folders_without_date_prefix(
+    fake_client: FakeClient,
+) -> None:
+    for index in range(3):
+        file_name = f"2026-06-17T12_00_0{index}Z_old{index}.jsonl"
+        fake_client.storage.files[f"feeds/llm/2026/06/17/{file_name}"] = (
+            feed_file_bytes(request_ids=[f"old-{index}"])
+        )
+    latest_file_name = "2026-06-19T01_00_00Z_latest.jsonl"
+    fake_client.storage.files[f"feeds/llm/2026/06/19/{latest_file_name}"] = (
+        feed_file_bytes(request_ids=["latest"])
+    )
+
+    asyncio.run(
+        ingest_llm_feed_events.ingest(
+            ingest_args(
+                storage_access="direct",
+                source_prefix="room://feeds/llm",
+                file_retention="retain",
+                retained_source_prefix="room://llm-logger-files",
+                file_status_table="llm_feed_file_ingest_status",
+                limit_files=2,
+            )
+        )
+    )
+
+    source_paths = [
+        row["source_feed_path"]
+        for row in rows_for_table(fake_client, "llm_feed_events")
+    ]
+    assert f"room://llm-logger-files/2026/06/19/{latest_file_name}" in source_paths
 
 
 def test_retain_skips_retained_files_already_in_event_table(

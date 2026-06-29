@@ -21,6 +21,7 @@ container:
     --batch-size 500
     --file-batch-size 100
     --limit-files 250
+    --fresh-file-write-mode insert
     --file-retention retain
     --retained-source-prefix __RETAINED_SOURCE_PREFIX__
   working_dir: /room/.jobs/llm_proxy_processing/current

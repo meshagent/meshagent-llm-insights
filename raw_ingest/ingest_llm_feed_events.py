@@ -59,6 +59,7 @@ except ImportError:  # pragma: no cover - allows direct script execution in room
 T = TypeVar("T")
 FILE_RETENTION_CHOICES = ("none", "delete", "retain")
 STORAGE_ACCESS_CHOICES = ("filesystem", "direct")
+FRESH_FILE_WRITE_MODE_CHOICES = ("merge", "insert")
 DIRECT_STORAGE_OPERATION_CONCURRENCY = 8
 DIRECT_STORAGE_OPERATION_TIMEOUT_SECONDS = 45
 DIRECT_STORAGE_TRANSIENT_ATTEMPTS = 4
@@ -503,6 +504,23 @@ async def merge_rows_in_chunks(
         await merge_batch(client=client, table=table, rows=row_batch)
 
 
+async def insert_batch(*, client: RoomClient, table: str, rows: list[dict]) -> None:
+    if not rows:
+        return
+    await client.datasets.insert(table=table, records=rows)
+
+
+async def insert_rows_in_chunks(
+    *,
+    client: RoomClient,
+    table: str,
+    rows: list[dict],
+    batch_size: int,
+) -> None:
+    for row_batch in chunked(rows, batch_size):
+        await insert_batch(client=client, table=table, rows=row_batch)
+
+
 async def fetch_ingested_row_counts(
     *,
     client: RoomClient,
@@ -528,6 +546,19 @@ async def fetch_ingested_row_counts(
                 continue
             ingested_row_counts[source_path] = int(row.get("row_count") or 0)
     return ingested_row_counts
+
+
+async def delete_ingested_rows_for_source_paths(
+    *,
+    client: RoomClient,
+    table: str,
+    source_paths: list[str],
+) -> None:
+    for source_path_batch in chunked(source_paths, 500):
+        await client.datasets.delete(
+            table=table,
+            where=f"source_feed_path in ({sql_in(source_path_batch)})",
+        )
 
 
 async def filter_incomplete_feed_files(
@@ -702,7 +733,12 @@ async def list_storage_feed_files(
                 path=current_prefix
             ),
         )
-        for entry in sorted(entries, key=lambda value: value.name):
+        entries = sorted(
+            entries,
+            key=lambda value: value.name,
+            reverse=date_prefix is None and limit_files is not None,
+        )
+        for entry in entries:
             entry_path = storage_path_join(current_prefix, entry.name)
             if entry.is_folder:
                 if recursive:
@@ -753,6 +789,8 @@ async def fetch_retry_file_statuses(
     client: RoomClient,
     table: str | None,
     file_retention: str,
+    date_prefix: str | None,
+    stale_retry_after_seconds: int,
     limit_files: int | None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     if not table:
@@ -799,6 +837,11 @@ async def fetch_retry_file_statuses(
         status = row.get("status")
         if not isinstance(source_path, str):
             continue
+        if date_prefix and not retry_status_matches_date(
+            row=row,
+            date_prefix=date_prefix,
+        ):
+            continue
         if file_retention == "retain" and not isinstance(retained_path, str):
             continue
         if not isinstance(raw_path, str) and not isinstance(retained_path, str):
@@ -806,6 +849,7 @@ async def fetch_retry_file_statuses(
         if status == "failed" or is_stale_file_status(
             row.get("updated_at"),
             now=now,
+            retry_after_seconds=stale_retry_after_seconds,
         ):
             retry_rows.append(row)
         else:
@@ -813,6 +857,22 @@ async def fetch_retry_file_statuses(
     if limit_files is not None:
         retry_rows = retry_rows[:limit_files]
     return retry_rows, active_source_paths
+
+
+def retry_status_matches_date(*, row: dict[str, Any], date_prefix: str) -> bool:
+    for value in (
+        row.get("source_path"),
+        row.get("raw_path"),
+        row.get("retained_path"),
+    ):
+        if not isinstance(value, str):
+            continue
+        if (
+            Path(value).name.startswith(date_prefix)
+            or feed_path_day(value) == date_prefix
+        ):
+            return True
+    return False
 
 
 def coerce_datetime_utc(value: Any) -> datetime | None:
@@ -830,11 +890,16 @@ def coerce_datetime_utc(value: Any) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-def is_stale_file_status(value: Any, *, now: datetime) -> bool:
+def is_stale_file_status(
+    value: Any,
+    *,
+    now: datetime,
+    retry_after_seconds: int = STALE_FILE_STATUS_RETRY_AFTER_SECONDS,
+) -> bool:
     updated_at = coerce_datetime_utc(value)
     if updated_at is None:
         return True
-    return (now - updated_at).total_seconds() >= STALE_FILE_STATUS_RETRY_AFTER_SECONDS
+    return (now - updated_at).total_seconds() >= retry_after_seconds
 
 
 def retry_status_file(
@@ -874,6 +939,56 @@ def dedupe_storage_files(files: Iterable[StorageFeedFile]) -> list[StorageFeedFi
         if existing is None or item.attempt_count > existing.attempt_count:
             by_source_path[item.source_feed_path] = item
     return sorted(by_source_path.values(), key=lambda item: item.raw_path)
+
+
+def dedupe_storage_files_in_order(
+    files: Iterable[StorageFeedFile],
+) -> list[StorageFeedFile]:
+    by_source_path: dict[str, StorageFeedFile] = {}
+    source_path_order: list[str] = []
+    for item in files:
+        existing = by_source_path.get(item.source_feed_path)
+        if existing is None:
+            source_path_order.append(item.source_feed_path)
+        if existing is None or item.attempt_count > existing.attempt_count:
+            by_source_path[item.source_feed_path] = item
+    return [by_source_path[source_path] for source_path in source_path_order]
+
+
+def select_direct_storage_files(
+    *,
+    retry_files: list[StorageFeedFile],
+    listed_files: list[StorageFeedFile],
+    active_source_paths: set[str],
+    limit_files: int | None,
+) -> list[StorageFeedFile]:
+    listed_candidates = dedupe_storage_files_in_order(
+        item
+        for item in listed_files
+        if item.source_feed_path not in active_source_paths
+    )
+    retry_candidates = dedupe_storage_files(retry_files)
+    if limit_files is None:
+        return dedupe_storage_files([*retry_candidates, *listed_candidates])
+    if not listed_candidates:
+        return retry_candidates[:limit_files]
+
+    listed_slots = max(1, limit_files // 2)
+    selected_listed = listed_candidates[:listed_slots]
+    retry_slots = max(0, limit_files - len(selected_listed))
+    selected_retries = retry_candidates[:retry_slots]
+
+    remaining_slots = limit_files - len(selected_retries) - len(selected_listed)
+    if remaining_slots > 0:
+        selected_listed.extend(
+            listed_candidates[
+                len(selected_listed) : len(selected_listed) + remaining_slots
+            ]
+        )
+
+    return dedupe_storage_files_in_order([*selected_retries, *selected_listed])[
+        :limit_files
+    ]
 
 
 async def record_storage_file_status(
@@ -955,6 +1070,8 @@ async def record_raw_ingest_heartbeat(
         "file_retention": args.file_retention,
         "storage_access": args.storage_access,
     }
+    if args.storage_access == "direct":
+        heartbeat_details["fresh_file_write_mode"] = args.fresh_file_write_mode
     if details:
         heartbeat_details.update(details)
     await record_pipeline_run(
@@ -1238,6 +1355,8 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
             client=client,
             table=args.file_status_table,
             file_retention=args.file_retention,
+            date_prefix=args.date_prefix,
+            stale_retry_after_seconds=args.stale_file_status_retry_after_seconds,
             limit_files=args.limit_files,
         )
         retry_files = [
@@ -1257,18 +1376,12 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
             recursive=args.recursive,
             limit_files=args.limit_files,
         )
-        files = dedupe_storage_files(
-            [
-                *retry_files,
-                *[
-                    item
-                    for item in listed_files
-                    if item.source_feed_path not in active_source_paths
-                ],
-            ]
+        files = select_direct_storage_files(
+            retry_files=retry_files,
+            listed_files=listed_files,
+            active_source_paths=active_source_paths,
+            limit_files=args.limit_files,
         )
-        if args.limit_files is not None:
-            files = files[: args.limit_files]
         print(
             "matched "
             f"{len(files)} direct storage feed files under {raw_prefix} "
@@ -1320,6 +1433,9 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
         missing_source_existing_rows_file_count = 0
         missing_source_no_rows_file_count = 0
         row_verification_failed_file_count = 0
+        repaired_partial_retry_file_count = 0
+        merged_row_count = 0
+        inserted_row_count = 0
         provider_counts: Counter[str] = Counter()
         metadata_type_counts: Counter[str] = Counter()
         ingested_at = datetime.now(UTC).replace(tzinfo=None)
@@ -1445,6 +1561,53 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
                     ingest_run_id=args.ingest_run_id,
                 )
 
+                existing_row_counts = await fetch_ingested_row_counts(
+                    client=client,
+                    source_table=args.table,
+                    source_paths=[
+                        prepared_file.item.source_feed_path
+                        for prepared_file in prepared_files
+                    ],
+                )
+                already_merged_files: list[PreparedStorageFeedFile] = []
+                merge_prepared_files: list[PreparedStorageFeedFile] = []
+                insert_prepared_files: list[PreparedStorageFeedFile] = []
+                rows_to_merge: list[dict] = []
+                rows_to_insert: list[dict] = []
+                for prepared_file in prepared_files:
+                    existing_count = existing_row_counts.get(
+                        prepared_file.item.source_feed_path, 0
+                    )
+                    is_retry_file = (
+                        prepared_file.item.source_feed_path in retry_source_paths
+                    )
+                    if is_retry_file and existing_count >= len(prepared_file.rows):
+                        already_merged_files.append(prepared_file)
+                        continue
+                    if (
+                        args.repair_partial_retry_source_paths
+                        and is_retry_file
+                        and 0 < existing_count < len(prepared_file.rows)
+                    ):
+                        await delete_ingested_rows_for_source_paths(
+                            client=client,
+                            table=args.table,
+                            source_paths=[prepared_file.item.source_feed_path],
+                        )
+                        existing_row_counts[prepared_file.item.source_feed_path] = 0
+                        repaired_partial_retry_file_count += 1
+                        existing_count = 0
+                    if (
+                        args.fresh_file_write_mode == "insert"
+                        and not is_retry_file
+                        and existing_count == 0
+                    ):
+                        insert_prepared_files.append(prepared_file)
+                        rows_to_insert.extend(prepared_file.rows)
+                        continue
+                    merge_prepared_files.append(prepared_file)
+                    rows_to_merge.extend(prepared_file.rows)
+
                 for row in rows:
                     provider_counts[row.get("provider") or "unknown"] += 1
                     metadata_type_counts[row.get("metadata_type") or "unknown"] += 1
@@ -1458,7 +1621,10 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
                             len(prepared_file.rows),
                             prepared_file.skipped_lines,
                         )
-                        for prepared_file in prepared_files
+                        for prepared_file in [
+                            *merge_prepared_files,
+                            *insert_prepared_files,
+                        ]
                     ],
                     status="merging",
                     room_name=args.room,
@@ -1467,14 +1633,26 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
                 await merge_rows_in_chunks(
                     client=client,
                     table=args.table,
-                    rows=rows,
+                    rows=rows_to_merge,
                     batch_size=args.batch_size,
                 )
-                row_count += len(rows)
+                await insert_rows_in_chunks(
+                    client=client,
+                    table=args.table,
+                    rows=rows_to_insert,
+                    batch_size=args.batch_size,
+                )
+                merged_row_count += len(rows_to_merge)
+                inserted_row_count += len(rows_to_insert)
+                row_count += len(rows_to_merge) + len(rows_to_insert)
                 print(
-                    "merged direct storage file batch "
-                    f"{file_batch_number}: {len(rows)} rows from "
-                    f"{len(prepared_files)} files ({row_count} rows total)"
+                    "wrote direct storage file batch "
+                    f"{file_batch_number}: "
+                    f"{len(rows_to_merge)} merged rows from "
+                    f"{len(merge_prepared_files)} files, "
+                    f"{len(rows_to_insert)} inserted rows from "
+                    f"{len(insert_prepared_files)} files "
+                    f"({row_count} rows total)"
                 )
 
                 ingested_row_counts = await fetch_ingested_row_counts(
@@ -1485,8 +1663,8 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
                         for prepared_file in prepared_files
                     ],
                 )
-                verified_files: list[PreparedStorageFeedFile] = []
-                for prepared_file in prepared_files:
+                verified_files: list[PreparedStorageFeedFile] = already_merged_files[:]
+                for prepared_file in [*merge_prepared_files, *insert_prepared_files]:
                     item = prepared_file.item
                     row_verified = ingested_row_counts.get(
                         item.source_feed_path, 0
@@ -1502,7 +1680,7 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
                             ingest_run_id=args.ingest_run_id,
                             row_count=len(prepared_file.rows),
                             skipped_lines=prepared_file.skipped_lines,
-                            last_error="merged row verification failed",
+                            last_error="written row verification failed",
                         )
                         continue
                     verified_files.append(prepared_file)
@@ -1559,10 +1737,17 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
                         "row_verification_failed_files": (
                             row_verification_failed_file_count
                         ),
+                        "repaired_partial_retry_files": (
+                            repaired_partial_retry_file_count
+                        ),
+                        "merged_write_rows": merged_row_count,
+                        "inserted_rows": inserted_row_count,
                     },
                 )
 
-            print(f"merged total rows: {row_count}")
+            print(f"written total rows: {row_count}")
+            print(f"merged rows: {merged_row_count}")
+            print(f"inserted rows: {inserted_row_count}")
             print(f"processed files: {processed_file_count}")
             if args.file_retention == "retain":
                 print(f"retained source files: {retained_file_count}")
@@ -1609,6 +1794,9 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
                     ),
                     "missing_source_no_rows_files": missing_source_no_rows_file_count,
                     "row_verification_failed_files": row_verification_failed_file_count,
+                    "repaired_partial_retry_files": repaired_partial_retry_file_count,
+                    "merged_write_rows": merged_row_count,
+                    "inserted_rows": inserted_row_count,
                     "providers": dict(sorted(provider_counts.items())),
                     "metadata_types": dict(sorted(metadata_type_counts.items())),
                 },
@@ -1646,6 +1834,9 @@ async def ingest_direct_storage(args: argparse.Namespace) -> None:
                     ),
                     "missing_source_no_rows_files": missing_source_no_rows_file_count,
                     "row_verification_failed_files": row_verification_failed_file_count,
+                    "repaired_partial_retry_files": repaired_partial_retry_file_count,
+                    "merged_write_rows": merged_row_count,
+                    "inserted_rows": inserted_row_count,
                 },
             )
             raise
@@ -1694,6 +1885,10 @@ async def ingest(args: argparse.Namespace) -> None:
         raise SystemExit("--batch-size must be greater than zero")
     if args.file_batch_size <= 0:
         raise SystemExit("--file-batch-size must be greater than zero")
+    if args.limit_files is not None and args.limit_files <= 0:
+        raise SystemExit("--limit-files must be greater than zero when provided")
+    if args.stale_file_status_retry_after_seconds < 0:
+        raise SystemExit("--stale-file-status-retry-after-seconds cannot be negative")
     if args.retained_rescan_days < 0:
         raise SystemExit("--retained-rescan-days must be zero or greater")
     if args.file_retention in {"delete", "retain"} and args.line_limit is not None:
@@ -2097,6 +2292,35 @@ def parse_args() -> argparse.Namespace:
             "Maximum number of files to process in one run. The scheduled task "
             "uses this as the per-run throttle; remaining files are picked up "
             "by the next run."
+        ),
+    )
+    parser.add_argument(
+        "--stale-file-status-retry-after-seconds",
+        type=int,
+        default=STALE_FILE_STATUS_RETRY_AFTER_SECONDS,
+        help=(
+            "Seconds before an in-progress file ingest status can be retried. "
+            "Use 0 for manual recovery backfills that need to retry immediately."
+        ),
+    )
+    parser.add_argument(
+        "--repair-partial-retry-source-paths",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "When retrying a stale direct-storage file, delete existing rows for "
+            "that source_feed_path before remerging if the row count is partial. "
+            "This repairs interrupted merges without touching complete files."
+        ),
+    )
+    parser.add_argument(
+        "--fresh-file-write-mode",
+        choices=FRESH_FILE_WRITE_MODE_CHOICES,
+        default="merge",
+        help=(
+            "How direct storage writes brand-new source files. 'merge' is fully "
+            "idempotent; 'insert' is faster and is only used for source paths "
+            "with no existing rows, while retry files still use merge."
         ),
     )
     parser.add_argument("--line-limit", type=int, help="Debug limit for JSONL rows.")
